@@ -6,8 +6,14 @@ export interface StopLossRemoteState {
   configs: Record<string, AssetStopLossConfig>;
   acks: StopAckMap;
   tableReady: boolean;
-  /** Authoritative open keys from `current_holdings` (server). */
-  openPositionKeys: string[];
+  /** Authoritative open keys from `current_holdings`; null if server could not load holdings. */
+  openPositionKeys: string[] | null;
+  openPositions: Array<{
+    key: string;
+    symbol: string;
+    market_type: string;
+    quantity: number;
+  }> | null;
 }
 
 export async function fetchStopLossRemote(): Promise<StopLossRemoteState> {
@@ -22,7 +28,12 @@ export async function fetchStopLossRemote(): Promise<StopLossRemoteState> {
     configs: payload.configs || {},
     acks: payload.acks || {},
     tableReady: payload.tableReady !== false,
-    openPositionKeys: Array.isArray(payload.openPositionKeys) ? payload.openPositionKeys : [],
+    openPositionKeys: Array.isArray(payload.openPositionKeys)
+      ? payload.openPositionKeys
+      : payload.openPositionKeys === null
+        ? null
+        : [],
+    openPositions: Array.isArray(payload.openPositions) ? payload.openPositions : null,
   };
 }
 

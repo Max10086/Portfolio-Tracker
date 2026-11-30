@@ -82,6 +82,9 @@ type TimeRange = '7d' | '30d' | '90d' | '365d' | 'all';
 const PAGE_SIZE = 1000;
 const MAX_SNAPSHOT_ROWS = 20000;
 const ANALYTICS_CACHE_TTL_MS = 10 * 60 * 1000;
+const ANALYTICS_RESPONSE_HEADERS = {
+  'Cache-Control': 'private, no-store, max-age=0',
+};
 
 interface AnalyticsCacheEntry {
   payload: unknown;
@@ -211,7 +214,7 @@ export async function GET(request: NextRequest) {
       cacheEntry &&
       Date.now() - cacheEntry.generatedAt <= ANALYTICS_CACHE_TTL_MS
     ) {
-      return NextResponse.json(cacheEntry.payload);
+      return NextResponse.json(cacheEntry.payload, { headers: ANALYTICS_RESPONSE_HEADERS });
     }
 
     const { data: txData, error: txError } = await supabase
@@ -802,7 +805,7 @@ export async function GET(request: NextRequest) {
       if (staleKey) cacheMap.delete(staleKey);
     }
 
-    return NextResponse.json(payload);
+    return NextResponse.json(payload, { headers: ANALYTICS_RESPONSE_HEADERS });
   } catch (error) {
     console.error('Analytics route failed:', error);
     return NextResponse.json(

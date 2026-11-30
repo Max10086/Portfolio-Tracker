@@ -40,6 +40,7 @@ import { MonthlyTimelineView } from '@/components/position-optimization/monthly-
 import { PositionTreemapView } from '@/components/position-optimization/position-treemap-view';
 import { StrategyQualityView } from '@/components/position-optimization/strategy-quality-view';
 import { StopLossView } from '@/components/position-optimization/stop-loss-view';
+import type { LiveHoldingSnapshot } from '@/lib/stops-held-assets';
 import { GatekeeperView } from '@/components/position-optimization/gatekeeper-view';
 import type { ClosedTradeRow } from '@/components/position-optimization/types';
 import {
@@ -177,10 +178,12 @@ function assetHistoryKey(symbol: string, marketType: string): string {
 interface PerformanceInsightsPanelProps {
   /** Increments when holdings/transactions change on the home page. */
   portfolioRefreshTrigger?: number;
+  liveHoldings?: LiveHoldingSnapshot[];
 }
 
 export function PerformanceInsightsPanel({
   portfolioRefreshTrigger = 0,
+  liveHoldings,
 }: PerformanceInsightsPanelProps) {
   const savedReviewsKey = 'portfolio-tracker-ai-reviews-v1';
   const defaultAiPrompt = `你是极其严苛且洞察力极强的资深交易教练与行为金融分析师。
@@ -287,10 +290,13 @@ export function PerformanceInsightsPanel({
     try {
       setLoading(true);
       setError(null);
-      const response = await fetch('/api/analytics', {
-        cache: 'no-store',
-        headers: { 'Cache-Control': 'no-cache' },
-      });
+      const response = await fetch(
+        `/api/analytics?_=${portfolioRefreshTrigger}-${Date.now()}`,
+        {
+          cache: 'no-store',
+          headers: { 'Cache-Control': 'no-cache' },
+        }
+      );
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
         const detail =
@@ -830,6 +836,7 @@ export function PerformanceInsightsPanel({
                 assets={allAssets}
                 assetNameByKey={assetNameByKey}
                 portfolioRefreshTrigger={portfolioRefreshTrigger}
+                liveHoldings={liveHoldings}
               />
             </TabsContent>
 

@@ -4,7 +4,7 @@ import { normalizeAssetNameKey } from '@/lib/asset-name-cache';
 import {
   deleteStopLossForAsset,
   fetchAllStopLossFromDb,
-  fetchOpenPositionKeysFromDb,
+  fetchOpenPositionsFromDb,
   upsertStopLossConfig,
 } from '@/lib/stop-loss-db';
 
@@ -15,15 +15,21 @@ export const dynamic = 'force-dynamic';
  */
 export async function GET() {
   try {
-    const [payload, openPositionKeys] = await Promise.all([
-      fetchAllStopLossFromDb(),
-      fetchOpenPositionKeysFromDb().catch(() => [] as string[]),
-    ]);
+    let openPositionKeys: string[] | null = null;
+    let openPositions: Awaited<ReturnType<typeof fetchOpenPositionsFromDb>> | null = null;
+    const payload = await fetchAllStopLossFromDb();
+    try {
+      openPositions = await fetchOpenPositionsFromDb();
+      openPositionKeys = openPositions.map((p) => p.key);
+    } catch (err) {
+      console.error('[stop-loss] open holdings keys failed:', err);
+    }
     return NextResponse.json({
       configs: payload.configs,
       acks: payload.acks,
       tableReady: payload.tableReady,
       openPositionKeys,
+      openPositions,
     });
   } catch (error) {
     console.error('[stop-loss] GET failed:', error);

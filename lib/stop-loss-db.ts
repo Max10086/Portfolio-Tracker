@@ -45,8 +45,15 @@ function configToRow(symbol: string, market_type: MarketType, config: AssetStopL
   };
 }
 
-/** Keys for non-cash positions with quantity above dust — from `current_holdings`. */
-export async function fetchOpenPositionKeysFromDb(): Promise<string[]> {
+export interface OpenPositionSnapshot {
+  key: string;
+  symbol: string;
+  market_type: string;
+  quantity: number;
+}
+
+/** Open non-cash positions from `current_holdings`. */
+export async function fetchOpenPositionsFromDb(): Promise<OpenPositionSnapshot[]> {
   const supabase = createServerClient();
   const { data, error } = await supabase
     .from('current_holdings')
@@ -57,16 +64,22 @@ export async function fetchOpenPositionKeysFromDb(): Promise<string[]> {
     throw error;
   }
 
-  const keys: string[] = [];
+  const out: OpenPositionSnapshot[] = [];
   for (const row of data || []) {
-    const symbol = String(row.symbol).trim();
+    const symbol = String(row.symbol).trim().toUpperCase();
     const market_type = String(row.market_type).trim().toUpperCase();
     const qty = Number(row.quantity);
     if (!Number.isFinite(qty) || qty <= MIN_OPEN_POSITION_QTY) continue;
     if (!isAssetEligibleForStopLoss(symbol, market_type)) continue;
-    keys.push(normalizeAssetNameKey(symbol, market_type));
+    const key = normalizeAssetNameKey(symbol, market_type);
+    out.push({ key, symbol, market_type, quantity: qty });
   }
-  return keys;
+  return out;
+}
+
+export async function fetchOpenPositionKeysFromDb(): Promise<string[]> {
+  const positions = await fetchOpenPositionsFromDb();
+  return positions.map((p) => p.key);
 }
 
 function isMissingTableError(message: string): boolean {

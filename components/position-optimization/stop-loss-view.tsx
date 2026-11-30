@@ -14,8 +14,10 @@ import {
   type StopTierId,
   assetRowKey,
 } from './types';
-import { isOpenPosition, isOpenPositionKey } from '@/lib/open-position';
-import { isAssetEligibleForStopLoss } from '@/lib/stop-loss-config';
+import {
+  mergeHeldAssetsForStops,
+  type LiveHoldingSnapshot,
+} from '@/lib/stops-held-assets';
 import {
   ackStorageKey,
   acknowledgeTier,
@@ -47,6 +49,8 @@ interface StopLossViewProps {
   assetNameByKey?: Record<string, string>;
   /** Bumps when portfolio transactions change — refetch holdings + stop sync. */
   portfolioRefreshTrigger?: number;
+  /** Same holdings feed as the portfolio card (updates immediately after trades). */
+  liveHoldings?: LiveHoldingSnapshot[];
 }
 
 type TierField = 'price' | 'sellPct';
@@ -231,20 +235,22 @@ export function StopLossView({
   assets,
   assetNameByKey = {},
   portfolioRefreshTrigger = 0,
+  liveHoldings,
 }: StopLossViewProps) {
   const [openPositionKeySet, setOpenPositionKeySet] = useState<Set<string> | null>(null);
+  const [serverOpenPositions, setServerOpenPositions] = useState<LiveHoldingSnapshot[] | null>(
+    null
+  );
 
   const heldAssets = useMemo(
     () =>
-      assets.filter((a) => {
-        const key = assetRowKey(a.symbol, a.marketType);
-        if (!isOpenPositionKey(key, openPositionKeySet)) return false;
-        if (openPositionKeySet === null && !isOpenPosition(a)) return false;
-        if (!isAssetEligibleForStopLoss(a.symbol, a.marketType)) return false;
-        const price = Number(a.currentPrice ?? 0);
-        return Number.isFinite(price) && price > 0;
-      }),
-    [assets, openPositionKeySet]
+      mergeHeldAssetsForStops(
+        assets,
+        liveHoldings,
+        openPositionKeySet,
+        serverOpenPositions
+      ),
+    [assets, liveHoldings, openPositionKeySet, serverOpenPositions]
   );
 
   const [drafts, setDrafts] = useState<Record<string, AssetDraft>>({});
@@ -269,7 +275,17 @@ export function StopLossView({
     try {
         const remote = await fetchStopLossRemote();
 
-        setOpenPositionKeySet(new Set(remote.openPositionKeys));
+        setOpenPositionKeySet(
+          remote.openPositionKeys === null ? null : new Set(remote.openPositionKeys)
+        );
+        setServerOpenPositions(
+          remote.openPositions?.map((p) => ({
+            key: p.key,
+            symbol: p.symbol,
+            market_type: p.market_type,
+            quantity: p.quantity,
+          })) ?? null
+        );
         setTableReady(remote.tableReady);
         const local = loadStopLossConfigs();
         const mergedConfigs = { ...remote.configs };

@@ -104,7 +104,19 @@ export default function Home() {
       </div>
 
       <section className="mt-8">
-        <PerformanceInsightsPanel portfolioRefreshTrigger={refreshKey} />
+        <PerformanceInsightsPanel
+          portfolioRefreshTrigger={refreshKey}
+          liveHoldings={holdings?.assets?.map((a) => ({
+            symbol: a.symbol,
+            market_type: a.market_type,
+            quantity: a.quantity,
+            price: a.price,
+            value: a.value,
+            currency: a.currency,
+            name: a.name,
+            tag: a.tag,
+          }))}
+        />
       </section>
     </main>
   );
