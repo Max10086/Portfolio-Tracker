@@ -1126,7 +1126,7 @@ export function StopLossView({
                       <dt className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
                         Price
                       </dt>
-                      <dd className="text-sm font-semibold tabular-nums text-foreground">
+                      <dd className="sm:whitespace-nowrap text-sm font-semibold tabular-nums text-foreground">
                         {formatPrice(price)}
                       </dd>
                     </div>
@@ -1134,13 +1134,11 @@ export function StopLossView({
                       <dt className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
                         Value
                       </dt>
-                      <dd className="tabular-nums">
-                        <span className="block text-xs font-medium text-foreground/85">
-                          {formatFullMoney(valueDisplay.amount, valueDisplay.currency)}
-                        </span>
+                      <dd className="sm:whitespace-nowrap text-xs font-medium tabular-nums text-foreground/85">
+                        {formatFullMoney(valueDisplay.amount, valueDisplay.currency)}
                         {valueDisplay.baseEquivalent != null && (
-                          <span className="block text-[11px] text-muted-foreground">
-                            ≈ {formatFullMoney(valueDisplay.baseEquivalent, normalizedBaseCurrency)}
+                          <span className="ml-1.5 text-[11px] font-normal text-muted-foreground">
+                            (≈ {formatFullMoney(valueDisplay.baseEquivalent, normalizedBaseCurrency)})
                           </span>
                         )}
                       </dd>
