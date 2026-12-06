@@ -14,6 +14,7 @@ import {
   type StopTierId,
   assetRowKey,
 } from './types';
+import { quoteCurrencyForMarket } from '@/lib/market-currency';
 import {
   mergeHeldAssetsForStops,
   type LiveHoldingSnapshot,
@@ -38,15 +39,25 @@ import {
 } from '@/lib/stop-loss-config';
 import {
   ackStopLossRemote,
+  clearCachedStopLossAck,
   clearStopLossAckRemote,
   deleteStopLossRemote,
   fetchStopLossRemote,
+  getCachedStopLossRemote,
+  isStopLossCacheReconciled,
+  markStopLossCacheReconciled,
+  removeCachedStopLossAsset,
   saveStopLossRemote,
+  updateCachedStopLossAck,
+  updateCachedStopLossConfig,
+  type StopLossRemoteState,
 } from '@/lib/stop-loss-client';
 
 interface StopLossViewProps {
   assets: AssetRow[];
   assetNameByKey?: Record<string, string>;
+  /** Portfolio base currency (currency of `asset.currentValue`, e.g. USD). */
+  baseCurrency?: string;
   /** Bumps when portfolio transactions change — refetch holdings + stop sync. */
   portfolioRefreshTrigger?: number;
   /** Same holdings feed as the portfolio card (updates immediately after trades). */
@@ -77,6 +88,18 @@ function configToDraft(config: AssetStopLossConfig): AssetDraft {
     retreat: { price: toStr(config.retreat.price), sellPct: toStr(config.retreat.sellPct) },
     bailout: { price: toStr(config.bailout.price), sellPct: toStr(config.bailout.sellPct) },
   };
+}
+
+function buildDraftsForAssets(
+  held: AssetRow[],
+  configs: Record<string, AssetStopLossConfig>
+): Record<string, AssetDraft> {
+  const out: Record<string, AssetDraft> = {};
+  for (const asset of held) {
+    const key = assetRowKey(asset.symbol, asset.marketType);
+    out[key] = configToDraft(configs[key] || emptyStopConfig());
+  }
+  return out;
 }
 
 function parseOptionalPositive(raw: string): number | null {
@@ -118,6 +141,51 @@ function formatUnitPrice(price: number, marketType: string, currency: string): s
     return `${currency} ${price.toLocaleString('en-US', { maximumFractionDigits: 6 })}`;
   }
   return formatFullMoney(price, currency);
+}
+
+interface StopPositionValueDisplay {
+  amount: number;
+  currency: string;
+  baseEquivalent: number | null;
+}
+
+/**
+ * `asset.currentValue` is denominated in portfolio `baseCurrency` (e.g. USD),
+ * while `price` is in the asset's native quote currency (`priceCurrency`, e.g. CNY/HKD).
+ * Compute native position value (`price * qty`) when quote currency differs from base currency
+ * so Value matches the Price currency instead of mislabeling the USD value as CNY/HKD.
+ */
+function resolveStopPositionValueDisplay(params: {
+  price: number;
+  qty: number;
+  priceCurrency: string;
+  baseValue: number;
+  baseCurrency: string;
+}): StopPositionValueDisplay {
+  const { price, qty, priceCurrency, baseValue, baseCurrency } = params;
+  const safeBaseValue = Number.isFinite(baseValue) ? baseValue : 0;
+
+  if (priceCurrency === baseCurrency) {
+    return {
+      amount: safeBaseValue,
+      currency: baseCurrency,
+      baseEquivalent: null,
+    };
+  }
+
+  if (Number.isFinite(price) && price > 0 && Number.isFinite(qty) && qty > 0) {
+    return {
+      amount: price * qty,
+      currency: priceCurrency,
+      baseEquivalent: safeBaseValue > 0 ? safeBaseValue : null,
+    };
+  }
+
+  return {
+    amount: safeBaseValue,
+    currency: baseCurrency,
+    baseEquivalent: null,
+  };
 }
 
 const TIER_ORDER: StopTierId[] = ['relief', 'retreat', 'bailout'];
@@ -175,6 +243,7 @@ interface EvaluatedRow {
   currency: string;
   price: number;
   qty: number;
+  valueDisplay: StopPositionValueDisplay;
   tiers: EvaluatedTier[];
   activeAlerts: EvaluatedTier[];
   worstActive: EvaluatedTier | null;
@@ -234,12 +303,32 @@ function MiniRiskBar({
 export function StopLossView({
   assets,
   assetNameByKey = {},
+  baseCurrency = 'USD',
   portfolioRefreshTrigger = 0,
   liveHoldings,
 }: StopLossViewProps) {
-  const [openPositionKeySet, setOpenPositionKeySet] = useState<Set<string> | null>(null);
+  const normalizedBaseCurrency = (baseCurrency || 'USD').trim().toUpperCase();
+  const initialRemoteRef = useRef<StopLossRemoteState | null | undefined>(undefined);
+  if (initialRemoteRef.current === undefined) {
+    initialRemoteRef.current = getCachedStopLossRemote();
+  }
+  const initialRemote = initialRemoteRef.current;
+
+  const [openPositionKeySet, setOpenPositionKeySet] = useState<Set<string> | null>(() =>
+    initialRemote
+      ? initialRemote.openPositionKeys === null
+        ? null
+        : new Set(initialRemote.openPositionKeys)
+      : null
+  );
   const [serverOpenPositions, setServerOpenPositions] = useState<LiveHoldingSnapshot[] | null>(
-    null
+    () =>
+      initialRemote?.openPositions?.map((p) => ({
+        key: p.key,
+        symbol: p.symbol,
+        market_type: p.market_type,
+        quantity: p.quantity,
+      })) ?? null
   );
 
   const heldAssets = useMemo(
@@ -253,14 +342,30 @@ export function StopLossView({
     [assets, liveHoldings, openPositionKeySet, serverOpenPositions]
   );
 
-  const [drafts, setDrafts] = useState<Record<string, AssetDraft>>({});
-  const [acks, setAcks] = useState<StopAckMap>({});
-  const [remoteLoaded, setRemoteLoaded] = useState(false);
-  const [tableReady, setTableReady] = useState(true);
+  const [drafts, setDrafts] = useState<Record<string, AssetDraft>>(() => {
+    const local = loadStopLossConfigs();
+    const merged = initialRemote ? { ...local, ...initialRemote.configs } : local;
+    return buildDraftsForAssets(heldAssets, merged);
+  });
+  const [acks, setAcks] = useState<StopAckMap>(() => {
+    const localAcks = loadStopAcknowledgements();
+    return initialRemote ? mergeAckMaps(localAcks, initialRemote.acks) : localAcks;
+  });
+  const [remoteLoaded, setRemoteLoaded] = useState(() => Boolean(initialRemote));
+  const [tableReady, setTableReady] = useState(() => initialRemote?.tableReady ?? true);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [expandedEdit, setExpandedEdit] = useState<Record<string, boolean>>({});
   const [configVersion, setConfigVersion] = useState(0);
   const saveTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const dirtyKeysRef = useRef<Set<string>>(new Set());
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const heldKeysSignature = useMemo(
     () =>
@@ -271,104 +376,138 @@ export function StopLossView({
     [heldAssets]
   );
 
-  const syncStopLossRemote = useCallback(async () => {
+  const syncStopLossRemote = useCallback(async (portfolioVersion: number) => {
     try {
-        const remote = await fetchStopLossRemote();
+      const remote = await fetchStopLossRemote({ portfolioVersion });
+      if (!isMountedRef.current) return;
 
-        setOpenPositionKeySet(
-          remote.openPositionKeys === null ? null : new Set(remote.openPositionKeys)
-        );
-        setServerOpenPositions(
-          remote.openPositions?.map((p) => ({
-            key: p.key,
-            symbol: p.symbol,
-            market_type: p.market_type,
-            quantity: p.quantity,
-          })) ?? null
-        );
-        setTableReady(remote.tableReady);
-        const local = loadStopLossConfigs();
-        const mergedConfigs = { ...remote.configs };
+      if (remote === initialRemoteRef.current && isStopLossCacheReconciled(remote)) {
+        return;
+      }
+      initialRemoteRef.current = remote;
 
-        if (remote.tableReady) {
-          for (const [key, config] of Object.entries(local)) {
-            if (!isAssetKeyEligibleForStopLoss(key)) continue;
-            if (!mergedConfigs[key] && configHasData(config)) {
-              try {
-                await saveStopLossRemote(key, config);
-                mergedConfigs[key] = config;
-              } catch {
-                mergedConfigs[key] = config;
-              }
-            }
-          }
-        } else {
-          for (const [key, config] of Object.entries(local)) {
-            if (isAssetKeyEligibleForStopLoss(key)) {
+      setOpenPositionKeySet(
+        remote.openPositionKeys === null ? null : new Set(remote.openPositionKeys)
+      );
+      setServerOpenPositions(
+        remote.openPositions?.map((p) => ({
+          key: p.key,
+          symbol: p.symbol,
+          market_type: p.market_type,
+          quantity: p.quantity,
+        })) ?? null
+      );
+      setTableReady(remote.tableReady);
+      const local = loadStopLossConfigs();
+      const mergedConfigs = { ...remote.configs };
+
+      if (remote.tableReady) {
+        for (const [key, config] of Object.entries(local)) {
+          if (!isAssetKeyEligibleForStopLoss(key)) continue;
+          if (!mergedConfigs[key] && configHasData(config)) {
+            try {
+              await saveStopLossRemote(key, config);
+              mergedConfigs[key] = config;
+            } catch {
               mergedConfigs[key] = config;
             }
           }
         }
-
-        const ineligibleKeys = Object.keys(mergedConfigs).filter(
-          (key) => configHasData(mergedConfigs[key]) && !isAssetKeyEligibleForStopLoss(key)
-        );
-        for (const key of ineligibleKeys) {
-          delete mergedConfigs[key];
-          if (remote.tableReady) {
-            try {
-              await deleteStopLossRemote(key);
-            } catch {
-              // Best-effort cleanup for cash-like assets (e.g. USDT).
-            }
+      } else {
+        for (const [key, config] of Object.entries(local)) {
+          if (isAssetKeyEligibleForStopLoss(key)) {
+            mergedConfigs[key] = config;
           }
         }
+      }
 
-        saveStopLossConfigs(mergedConfigs);
-        setConfigVersion((v) => v + 1);
-
-        const localAcks = loadStopAcknowledgements();
-        let mergedAcks = mergeAckMaps(localAcks, remote.acks);
-        for (const key of ineligibleKeys) {
-          mergedAcks = clearAcksForAsset(mergedAcks, key);
-        }
-
+      const ineligibleKeys = Object.keys(mergedConfigs).filter(
+        (key) => configHasData(mergedConfigs[key]) && !isAssetKeyEligibleForStopLoss(key)
+      );
+      for (const key of ineligibleKeys) {
+        delete mergedConfigs[key];
         if (remote.tableReady) {
-          for (const [storageKey, entry] of Object.entries(localAcks)) {
-            if (remote.acks[storageKey]) continue;
-            const parsed = parseAckStorageKey(storageKey);
-            if (!parsed) continue;
-            try {
-              await ackStopLossRemote(
-                parsed.assetKey,
-                parsed.tierId,
-                entry.stopPrice,
-                entry.sellPct
-              );
-              mergedAcks = {
-                ...mergedAcks,
-                [storageKey]: entry,
-              };
-            } catch {
-              // Keep local ack until next successful sync.
-            }
+          try {
+            await deleteStopLossRemote(key);
+          } catch {
+            // Best-effort cleanup for cash-like assets (e.g. USDT).
           }
         }
+      }
 
-        setAcks(mergedAcks);
-        saveStopAcknowledgements(mergedAcks);
-        setSyncError(null);
+      saveStopLossConfigs(mergedConfigs);
+
+      const localAcks = loadStopAcknowledgements();
+      let mergedAcks = mergeAckMaps(localAcks, remote.acks);
+      for (const key of ineligibleKeys) {
+        mergedAcks = clearAcksForAsset(mergedAcks, key);
+      }
+
+      if (remote.tableReady) {
+        for (const [storageKey, entry] of Object.entries(localAcks)) {
+          if (remote.acks[storageKey]) continue;
+          const parsed = parseAckStorageKey(storageKey);
+          if (!parsed) continue;
+          try {
+            await ackStopLossRemote(
+              parsed.assetKey,
+              parsed.tierId,
+              entry.stopPrice,
+              entry.sellPct
+            );
+            mergedAcks = {
+              ...mergedAcks,
+              [storageKey]: entry,
+            };
+          } catch {
+            // Keep local ack until next successful sync.
+          }
+        }
+      }
+
+      saveStopAcknowledgements(mergedAcks);
+      markStopLossCacheReconciled(remote, mergedConfigs, mergedAcks);
+      if (!isMountedRef.current) return;
+
+      setDrafts((prev) => {
+        const next = { ...prev };
+        let changed = false;
+        for (const [key, config] of Object.entries(mergedConfigs)) {
+          if (dirtyKeysRef.current.has(key)) continue;
+          const nextDraft = configToDraft(config);
+          const cur = prev[key];
+          if (
+            !cur ||
+            cur.relief.price !== nextDraft.relief.price ||
+            cur.relief.sellPct !== nextDraft.relief.sellPct ||
+            cur.retreat.price !== nextDraft.retreat.price ||
+            cur.retreat.sellPct !== nextDraft.retreat.sellPct ||
+            cur.bailout.price !== nextDraft.bailout.price ||
+            cur.bailout.sellPct !== nextDraft.bailout.sellPct
+          ) {
+            next[key] = nextDraft;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setAcks(mergedAcks);
+      setConfigVersion((v) => v + 1);
+      setSyncError(null);
     } catch (err) {
-        const fallbackAcks = loadStopAcknowledgements();
-        setAcks(fallbackAcks);
-        setSyncError(err instanceof Error ? err.message : 'Failed to load stop settings');
+      if (!isMountedRef.current) return;
+      const fallbackAcks = loadStopAcknowledgements();
+      setAcks(fallbackAcks);
+      setSyncError(err instanceof Error ? err.message : 'Failed to load stop settings');
     } finally {
+      if (isMountedRef.current) {
         setRemoteLoaded(true);
+      }
     }
   }, []);
 
   useEffect(() => {
-    void syncStopLossRemote();
+    void syncStopLossRemote(portfolioRefreshTrigger);
   }, [syncStopLossRemote, portfolioRefreshTrigger]);
 
   const heldKeySet = useMemo(
@@ -377,45 +516,56 @@ export function StopLossView({
   );
 
   useEffect(() => {
-    if (!remoteLoaded) return;
     const stored = loadStopLossConfigs();
     setDrafts((prev) => {
       const next = { ...prev };
+      let changed = false;
       for (const key of Object.keys(next)) {
         if (!heldKeySet.has(key)) {
           delete next[key];
+          changed = true;
         }
       }
       for (const asset of heldAssets) {
         const key = assetRowKey(asset.symbol, asset.marketType);
         if (!(key in next)) {
           next[key] = configToDraft(stored[key] || emptyStopConfig());
+          changed = true;
         }
       }
-      return next;
+      return changed ? next : prev;
     });
-  }, [heldKeysSignature, heldAssets, remoteLoaded, heldKeySet]);
+  }, [heldKeysSignature, heldAssets, heldKeySet]);
 
   const persistDraft = useCallback((assetKey: string, draft: AssetDraft) => {
     const config = draftToConfig(draft);
+    dirtyKeysRef.current.add(assetKey);
     const stored = loadStopLossConfigs();
     stored[assetKey] = config;
     saveStopLossConfigs(stored);
+    updateCachedStopLossConfig(assetKey, config);
 
     if (!tableReady) return;
 
     const existing = saveTimersRef.current[assetKey];
     if (existing) clearTimeout(existing);
-    saveTimersRef.current[assetKey] = setTimeout(() => {
+    const timer = setTimeout(() => {
       void saveStopLossRemote(assetKey, config)
         .then(() => {
+          if (saveTimersRef.current[assetKey] === timer) {
+            dirtyKeysRef.current.delete(assetKey);
+            delete saveTimersRef.current[assetKey];
+          }
+          if (!isMountedRef.current) return;
           setSyncError(null);
           setConfigVersion((v) => v + 1);
         })
         .catch((err) => {
+          if (!isMountedRef.current) return;
           setSyncError(err instanceof Error ? err.message : 'Failed to save stop settings');
         });
     }, 450);
+    saveTimersRef.current[assetKey] = timer;
     setConfigVersion((v) => v + 1);
   }, [tableReady]);
 
@@ -437,9 +587,11 @@ export function StopLossView({
       const pending = saveTimersRef.current[assetKey];
       if (pending) clearTimeout(pending);
       delete saveTimersRef.current[assetKey];
+      dirtyKeysRef.current.add(assetKey);
 
       const stored = loadStopLossConfigs();
       saveStopLossConfigs(removeStopLossConfigForAsset(stored, assetKey));
+      removeCachedStopLossAsset(assetKey);
 
       setDrafts((prev) => {
         if (!(assetKey in prev)) return prev;
@@ -463,9 +615,12 @@ export function StopLossView({
       if (!tableReady) return;
       try {
         await deleteStopLossRemote(assetKey);
-        setSyncError(null);
+        dirtyKeysRef.current.delete(assetKey);
+        if (isMountedRef.current) setSyncError(null);
       } catch (err) {
-        setSyncError(err instanceof Error ? err.message : 'Failed to delete stop settings');
+        if (isMountedRef.current) {
+          setSyncError(err instanceof Error ? err.message : 'Failed to delete stop settings');
+        }
       }
     },
     [tableReady]
@@ -495,7 +650,18 @@ export function StopLossView({
       const config = draftToConfig(draft);
       const price = asset.currentPrice ?? 0;
       const qty = asset.quantity ?? 0;
-      const currency = asset.priceCurrency || 'USD';
+      const currency = (
+        asset.priceCurrency || quoteCurrencyForMarket(asset.marketType)
+      )
+        .trim()
+        .toUpperCase();
+      const valueDisplay = resolveStopPositionValueDisplay({
+        price,
+        qty,
+        priceCurrency: currency,
+        baseValue: asset.currentValue,
+        baseCurrency: normalizedBaseCurrency,
+      });
 
       const tiers: EvaluatedTier[] = TIER_ORDER.map((tierId) => {
         const meta = STOP_TIER_META[tierId];
@@ -546,6 +712,7 @@ export function StopLossView({
         currency,
         price,
         qty,
+        valueDisplay,
         tiers,
         activeAlerts,
         worstActive,
@@ -553,7 +720,7 @@ export function StopLossView({
         ladderMax: rawMax + pad,
       };
     });
-  }, [heldAssets, drafts, acks]);
+  }, [heldAssets, drafts, acks, normalizedBaseCurrency]);
 
   useEffect(() => {
     if (!remoteLoaded) return;
@@ -572,6 +739,9 @@ export function StopLossView({
       }
       if (clearedTiers.length === 0) return prev;
       saveStopAcknowledgements(next);
+      for (const item of clearedTiers) {
+        clearCachedStopLossAck(item.assetKey, item.tierId);
+      }
       if (tableReady) {
         for (const item of clearedTiers) {
           void clearStopLossAckRemote(item.assetKey, item.tierId).catch(() => {});
@@ -592,12 +762,15 @@ export function StopLossView({
       saveStopAcknowledgements(next);
       return next;
     });
+    updateCachedStopLossAck(assetKey, tierId, stopPrice, sellPct);
     if (!tableReady) return;
     try {
       await ackStopLossRemote(assetKey, tierId, stopPrice, sellPct);
-      setSyncError(null);
+      if (isMountedRef.current) setSyncError(null);
     } catch (err) {
-      setSyncError(err instanceof Error ? err.message : 'Failed to save acknowledgement');
+      if (isMountedRef.current) {
+        setSyncError(err instanceof Error ? err.message : 'Failed to save acknowledgement');
+      }
     }
   };
 
@@ -639,6 +812,9 @@ export function StopLossView({
       saveStopAcknowledgements(next);
       return next;
     });
+    for (const item of pending) {
+      updateCachedStopLossAck(item.assetKey, item.tierId, item.stopPrice, item.sellPct);
+    }
 
     if (!tableReady) return;
     void (async () => {
@@ -648,9 +824,11 @@ export function StopLossView({
             ackStopLossRemote(item.assetKey, item.tierId, item.stopPrice, item.sellPct)
           )
         );
-        setSyncError(null);
+        if (isMountedRef.current) setSyncError(null);
       } catch (err) {
-        setSyncError(err instanceof Error ? err.message : 'Failed to save acknowledgement');
+        if (isMountedRef.current) {
+          setSyncError(err instanceof Error ? err.message : 'Failed to save acknowledgement');
+        }
       }
     })();
   };
@@ -912,7 +1090,7 @@ export function StopLossView({
 
       <div className="grid gap-6 xl:grid-cols-2">
         {sorted.map((row) => {
-          const { asset, key, currency, price, qty, tiers, activeAlerts } = row;
+          const { asset, key, currency, price, valueDisplay, tiers, activeAlerts } = row;
           const displayName = assetNameByKey[key] || asset.name || asset.symbol;
           const showEdit = expandedEdit[key] ?? false;
           const formatPrice = (n: number) => formatUnitPrice(n, asset.marketType, currency);
@@ -931,7 +1109,7 @@ export function StopLossView({
                     {asset.symbol} · {asset.marketType}
                   </p>
                 </div>
-                <div className="flex shrink-0 items-start gap-1">
+                <div className="flex shrink-0 items-start gap-2">
                   <Button
                     type="button"
                     variant="ghost"
@@ -943,12 +1121,31 @@ export function StopLossView({
                   >
                     <Trash2 className="h-4 w-4" aria-hidden />
                   </Button>
-                  <div className="text-right">
-                    <p className="text-sm font-semibold tabular-nums">{formatPrice(price)}</p>
-                    <p className="text-xs text-muted-foreground tabular-nums">
-                      {formatFullMoney(asset.currentValue, currency)}
-                    </p>
-                  </div>
+                  <dl className="space-y-0.5 text-right">
+                    <div className="flex items-baseline justify-end gap-2">
+                      <dt className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                        Price
+                      </dt>
+                      <dd className="text-sm font-semibold tabular-nums text-foreground">
+                        {formatPrice(price)}
+                      </dd>
+                    </div>
+                    <div className="flex items-baseline justify-end gap-2">
+                      <dt className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                        Value
+                      </dt>
+                      <dd className="tabular-nums">
+                        <span className="block text-xs font-medium text-foreground/85">
+                          {formatFullMoney(valueDisplay.amount, valueDisplay.currency)}
+                        </span>
+                        {valueDisplay.baseEquivalent != null && (
+                          <span className="block text-[11px] text-muted-foreground">
+                            ≈ {formatFullMoney(valueDisplay.baseEquivalent, normalizedBaseCurrency)}
+                          </span>
+                        )}
+                      </dd>
+                    </div>
+                  </dl>
                 </div>
               </header>
 

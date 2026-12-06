@@ -100,7 +100,13 @@ export async function fetchAllStopLossFromDb(): Promise<{
   try {
     const supabase = createServerClient();
 
-    const { data: rows, error: configError } = await supabase.from('asset_stop_loss').select('*');
+    const [
+      { data: rows, error: configError },
+      { data: ackRows, error: ackError },
+    ] = await Promise.all([
+      supabase.from('asset_stop_loss').select('*'),
+      supabase.from('asset_stop_loss_ack').select('*'),
+    ]);
 
     if (configError) {
       if (isMissingTableError(configError.message)) {
@@ -109,18 +115,16 @@ export async function fetchAllStopLossFromDb(): Promise<{
       throw configError;
     }
 
-    for (const row of rows || []) {
-      const key = normalizeAssetNameKey(String(row.symbol), String(row.market_type));
-      configs[key] = rowToConfig(row as Record<string, unknown>);
-    }
-
-    const { data: ackRows, error: ackError } = await supabase.from('asset_stop_loss_ack').select('*');
-
     if (ackError) {
       if (isMissingTableError(ackError.message)) {
         return { configs, acks, tableReady: false };
       }
       throw ackError;
+    }
+
+    for (const row of rows || []) {
+      const key = normalizeAssetNameKey(String(row.symbol), String(row.market_type));
+      configs[key] = rowToConfig(row as Record<string, unknown>);
     }
 
     for (const row of ackRows || []) {

@@ -15,15 +15,14 @@ export const dynamic = 'force-dynamic';
  */
 export async function GET() {
   try {
-    let openPositionKeys: string[] | null = null;
-    let openPositions: Awaited<ReturnType<typeof fetchOpenPositionsFromDb>> | null = null;
-    const payload = await fetchAllStopLossFromDb();
-    try {
-      openPositions = await fetchOpenPositionsFromDb();
-      openPositionKeys = openPositions.map((p) => p.key);
-    } catch (err) {
-      console.error('[stop-loss] open holdings keys failed:', err);
-    }
+    const [payload, openPositions] = await Promise.all([
+      fetchAllStopLossFromDb(),
+      fetchOpenPositionsFromDb().catch((err) => {
+        console.error('[stop-loss] open holdings keys failed:', err);
+        return null;
+      }),
+    ]);
+    const openPositionKeys = openPositions ? openPositions.map((p) => p.key) : null;
     return NextResponse.json({
       configs: payload.configs,
       acks: payload.acks,

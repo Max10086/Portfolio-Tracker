@@ -1,5 +1,6 @@
 import type { AssetRow } from '@/components/position-optimization/types';
 import { assetRowKey } from '@/components/position-optimization/types';
+import { quoteCurrencyForMarket } from '@/lib/market-currency';
 import { MIN_OPEN_POSITION_QTY } from '@/lib/open-position';
 import { isAssetEligibleForStopLoss } from '@/lib/stop-loss-config';
 
@@ -40,7 +41,7 @@ function liveToAssetRow(h: LiveHoldingSnapshot, analytics?: AssetRow): AssetRow 
     hasOpenPosition: true,
     quantity: qty,
     currentPrice: price,
-    priceCurrency: h.currency || analytics?.priceCurrency || 'USD',
+    priceCurrency: h.currency || analytics?.priceCurrency || quoteCurrencyForMarket(marketType),
   };
 }
 

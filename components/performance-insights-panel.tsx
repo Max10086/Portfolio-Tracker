@@ -40,6 +40,10 @@ import { MonthlyTimelineView } from '@/components/position-optimization/monthly-
 import { PositionTreemapView } from '@/components/position-optimization/position-treemap-view';
 import { StrategyQualityView } from '@/components/position-optimization/strategy-quality-view';
 import { StopLossView } from '@/components/position-optimization/stop-loss-view';
+import {
+  invalidateStopLossRemoteCache,
+  prefetchStopLossRemote,
+} from '@/lib/stop-loss-client';
 import type { LiveHoldingSnapshot } from '@/lib/stops-held-assets';
 import { GatekeeperView } from '@/components/position-optimization/gatekeeper-view';
 import type { ClosedTradeRow } from '@/components/position-optimization/types';
@@ -287,6 +291,7 @@ export function PerformanceInsightsPanel({
   };
 
   const fetchAnalytics = async () => {
+    invalidateStopLossRemoteCache();
     try {
       setLoading(true);
       setError(null);
@@ -356,6 +361,11 @@ export function PerformanceInsightsPanel({
       setTxHistoryReady(true);
     })();
   }, [loading, data?.generatedAt]);
+
+  useEffect(() => {
+    if (loading || !data) return;
+    prefetchStopLossRemote({ portfolioVersion: portfolioRefreshTrigger });
+  }, [loading, data?.generatedAt, portfolioRefreshTrigger]);
 
   useEffect(() => {
     if (!data?.breakdowns.byAsset?.length) return;
@@ -835,6 +845,7 @@ export function PerformanceInsightsPanel({
               <StopLossView
                 assets={allAssets}
                 assetNameByKey={assetNameByKey}
+                baseCurrency={baseCurrency}
                 portfolioRefreshTrigger={portfolioRefreshTrigger}
                 liveHoldings={liveHoldings}
               />
